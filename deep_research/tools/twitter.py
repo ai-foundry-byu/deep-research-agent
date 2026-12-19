@@ -1,19 +1,8 @@
-"""X/Twitter search tool — twitterapi.io (real tweets) with a Brave fallback.
+"""Search X with dated results or fall back to Brave.
 
-The official X API killed its free read tier (pay-per-use only as of Feb 2026),
-x.com returns HTTP 402 to scrapers, and Nitter is dead. So real, dated tweets
-come from twitterapi.io — a third-party read API at ~$0.15/1k tweets
-(~$0.03 for a 200-tweet run). Set TWITTERAPI_IO_KEY in the env to enable it.
-
-Path selection:
-  1. twitterapi.io (preferred): if TWITTERAPI_IO_KEY is set, hit the advanced
-     search endpoint for real tweets with author, exact date, text, engagement,
-     and a precise `since_time:` day-window. This is the high-fidelity path.
-  2. Brave fallback (zero-cred): site:x.com search via Brave. Sparse, undated,
-     low fidelity — used only when no twitterapi.io key is present.
-
-Both return the same formatted-string shape so the research loop is agnostic.
-Get a key (free starter credits, no card) at https://twitterapi.io.
+Set SORSA_API_KEY for metered Sorsa search. Otherwise the legacy
+TWITTERAPI_IO_KEY path is used when configured. Both use the same
+page budget and fall back to Brave when the selected search fails.
 """
 import httpx
 import os
@@ -31,21 +20,31 @@ async def twitter_search(
     """Search X/Twitter for real, dated posts.
 
     Args:
-        query: search keywords (twitterapi.io also accepts operators like
+        query: search keywords (including operators like
             from:user, OR, since_time:/until_time:)
         count: max tweets to return
         freshness: Brave recency window for the fallback path (pd/pw/pm/py/"")
-        days: trailing-window in days for the twitterapi.io path (e.g. 90 =
+        days: trailing-window in days for API searches (e.g. 90 =
             past ~3 months). Translated to a `since_time:` epoch operator and
             paginated newest-first.
 
     Returns:
         Formatted tweet results with author, exact date, text, URL, engagement.
     """
+    if count <= 0 or not query.strip():
+        return "No X/Twitter results found"
+    sorsa_key = os.environ.get("SORSA_API_KEY", "").strip()
+    if sorsa_key:
+        try:
+            return await _twitter_via_search(query, count, days, sorsa_key, sorsa=True)
+        except Exception:
+            brave = await _twitter_via_brave(query, count, freshness)
+            return f"(Sorsa search failed — fell back to Brave)\n\n{brave}"
+
     apiio_key = os.environ.get("TWITTERAPI_IO_KEY")
     if apiio_key:
         try:
-            return await _twitter_via_apiio(query, count, days, apiio_key)
+            return await _twitter_via_search(query, count, days, apiio_key)
         except Exception as e:
             brave = await _twitter_via_brave(query, count, freshness)
             return f"(twitterapi.io failed: {str(e)[:120]} — fell back to Brave)\n\n{brave}"
@@ -53,17 +52,10 @@ async def twitter_search(
     return await _twitter_via_brave(query, count, freshness)
 
 
-async def _twitter_via_apiio(query: str, count: int, days: int | None, api_key: str) -> str:
-    """High-fidelity path: real tweets via twitterapi.io advanced search.
-
-    Contract (verified 2026-06-08):
-      GET https://api.twitterapi.io/twitter/tweet/advanced_search
-      header: x-api-key
-      params: query, queryType=Latest|Top, cursor
-      resp:   {tweets:[{id,text,url,createdAt,author:{userName},
-                        likeCount,retweetCount}], has_next_page, next_cursor}
-      ~20 tweets/page; $0.15/1k tweets.
-    """
+async def _twitter_via_search(
+    query: str, count: int, days: int | None, api_key: str, *, sorsa: bool = False
+) -> str:
+    """Fetch dated posts, keeping provider credentials and cursors separate."""
     import time
 
     q = query
@@ -77,21 +69,38 @@ async def _twitter_via_apiio(query: str, count: int, days: int | None, api_key: 
     pages = 0
     max_pages = min(10, max(1, (count // 20) + 1))  # ~20/page; bound the spend
 
+    seen_ids = set()
+    seen_cursors = set()
     async with httpx.AsyncClient(timeout=30.0) as client:
         while len(tweets) < count and pages < max_pages:
-            params = {"query": q, "queryType": "Latest"}
-            if cursor:
-                params["cursor"] = cursor
-            resp = await client.get(_APIIO_URL, headers={"x-api-key": api_key}, params=params)
+            if sorsa:
+                payload = {"query": q, "order": "latest"}
+                if cursor:
+                    payload["next_cursor"] = cursor
+                resp = await client.post(
+                    "https://api.sorsa.io/v3/search-tweets",
+                    headers={"ApiKey": api_key}, json=payload, follow_redirects=False,
+                )
+            else:
+                params = {"query": q, "queryType": "Latest"}
+                if cursor:
+                    params["cursor"] = cursor
+                resp = await client.get(_APIIO_URL, headers={"x-api-key": api_key}, params=params)
             resp.raise_for_status()
             data = resp.json()
-            tweets.extend(data.get("tweets", []) or [])
+            batch = data.get("tweets") or []
+            for t in batch:
+                post_id = t.get("id")
+                if post_id and post_id in seen_ids:
+                    continue
+                if post_id:
+                    seen_ids.add(post_id)
+                tweets.append(t)
             pages += 1
-            if not data.get("has_next_page"):
+            cursor = data.get("next_cursor")
+            if not batch or not cursor or cursor in seen_cursors or (not sorsa and not data.get("has_next_page")):
                 break
-            cursor = data.get("next_cursor", "") or ""
-            if not cursor:
-                break
+            seen_cursors.add(cursor)
 
     tweets = tweets[:count]
     if not tweets:
@@ -99,12 +108,12 @@ async def _twitter_via_apiio(query: str, count: int, days: int | None, api_key: 
 
     formatted = []
     for t in tweets:
-        author = (t.get("author") or {}).get("userName", "")
-        date = _normalize_date(t.get("createdAt", ""))
-        likes = t.get("likeCount", 0)
-        rts = t.get("retweetCount", 0)
+        author = (t.get("author") or {}).get("userName") or (t.get("user") or {}).get("username", "")
+        date = _normalize_date(t.get("createdAt") or t.get("created_at", ""))
+        likes = t.get("likeCount", t.get("likes_count", 0))
+        rts = t.get("retweetCount", t.get("retweet_count", 0))
         url = t.get("url", "") or (f"https://x.com/{author}/status/{t.get('id','')}" if author else "")
-        text = (t.get("text", "") or "").replace("\n", " ").strip()
+        text = (t.get("text") or t.get("full_text") or "").replace("\n", " ").strip()
         entry = f"**@{author}** [{date}] ({likes} likes, {rts} reposts)\n{url}\n{text}"
         formatted.append(entry)
     return "\n\n---\n\n".join(formatted)
